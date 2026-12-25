@@ -4,11 +4,15 @@ All commands output JSON by default. Use --table for human-readable tables.
 """
 
 import json
+import os
+import sqlite3
 import sys
+import time
 
 import click
 
 from .reader import WeComReader
+from .export.raw import export_all
 
 
 def _json_output(data, pretty=True):
@@ -51,6 +55,83 @@ def init(ctx, timeout, verbose):
         sys.exit(1)
 
 
+def _message_marker(decrypted_dir: str):
+    """Return a compact marker for detecting newly decrypted messages."""
+    path = os.path.join(decrypted_dir, "message.db")
+    if not os.path.isfile(path):
+        return None
+    try:
+        conn = sqlite3.connect(path)
+        row = conn.execute(
+            "SELECT COUNT(*), MAX(message_id), MAX(sequence) FROM message_table"
+        ).fetchone()
+        conn.close()
+        return tuple(row) if row else None
+    except sqlite3.Error:
+        return None
+
+
+@main.command()
+@click.option("--interval", default=1.0, type=float, show_default=True,
+              help="Seconds between host-side refreshes")
+@click.option("--timeout", default=120, help="Initial memory scan timeout (seconds)")
+@click.option("--verbose", "verbose_scan", is_flag=True,
+              help="Print key extraction progress")
+@click.pass_context
+def watch(ctx, interval, timeout, verbose_scan):
+    """Continuously refresh decrypted databases while WXWork is running.
+
+    Run this command on Windows alongside Docker.  The first iteration reads
+    the WXWork process key.  Later iterations reuse that key and atomically
+    replace the decrypted snapshots mounted by the web container.
+    """
+    if interval <= 0:
+        raise click.ClickException("--interval must be greater than zero")
+
+    reader: WeComReader = ctx.obj["reader"]
+    try:
+        result = reader.init(timeout=timeout, verbose=verbose_scan)
+    except Exception as exc:
+        _json_output({"success": False, "error": str(exc)})
+        raise SystemExit(1)
+    if not result.get("success"):
+        _json_output(result)
+        raise SystemExit(1)
+
+    marker = _message_marker(reader.decrypted_dir)
+    _json_output({
+        "event": "watch_started",
+        "observed_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "marker": marker,
+        **result,
+    })
+    sys.stdout.flush()
+    try:
+        while True:
+            time.sleep(interval)
+            try:
+                result = reader.init(timeout=timeout, verbose=False)
+                new_marker = _message_marker(reader.decrypted_dir)
+                if new_marker != marker:
+                    marker = new_marker
+                    _json_output({
+                        "event": "updated",
+                        "observed_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                        "marker": marker,
+                        **result,
+                    })
+                    sys.stdout.flush()
+            except Exception as exc:
+                _json_output({
+                    "event": "refresh_error",
+                    "observed_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                    "error": str(exc),
+                })
+                sys.stdout.flush()
+    except KeyboardInterrupt:
+        click.echo("watch stopped", err=True)
+
+
 @main.command()
 @click.pass_context
 def status(ctx):
@@ -64,12 +145,19 @@ def status(ctx):
 @click.option("--offset", default=0, help="Pagination offset")
 @click.option("--keyword", "-k", help="Filter by keyword")
 @click.option("--type", "session_type", help="Filter by type (R/S/M/O/Y)")
+@click.option("--category", "session_category", type=click.Choice([
+    "internal_group", "external_group", "colleague", "customer"
+]), help="Filter by internal/external group or colleague/customer")
 @click.pass_context
-def sessions(ctx, limit, offset, keyword, session_type):
+def sessions(ctx, limit, offset, keyword, session_type, session_category):
     """List WeCom sessions/conversations."""
     reader: WeComReader = ctx.obj["reader"]
     result = reader.list_sessions(
-        limit=limit, offset=offset, keyword=keyword, session_type=session_type
+        limit=limit,
+        offset=offset,
+        keyword=keyword,
+        session_type=session_type,
+        session_category=session_category,
     )
     _json_output({"count": len(result), "sessions": result})
 
@@ -155,6 +243,27 @@ def export(ctx, session_id, fmt, output):
         _json_output({"success": True, "output": output, "count": len(messages)})
     else:
         click.echo(data)
+
+
+@main.command("export-all")
+@click.option("--output-dir", required=True, help="Directory that will receive a timestamped export folder")
+@click.option("--media-dir", envvar="WECOM_MEDIA_ROOT", help="WXWork Cache directory")
+@click.option("--no-custom-emoji-download", is_flag=True, help="Keep custom-emoji URLs without downloading images")
+@click.pass_context
+def export_all_command(ctx, output_dir, media_dir, no_custom_emoji_download):
+    """Export every message and classify/copy available attachments."""
+    reader: WeComReader = ctx.obj["reader"]
+    try:
+        result = export_all(
+            output_dir=output_dir,
+            decrypted_dir=reader.decrypted_dir,
+            media_dir=media_dir,
+            download_custom_emoji=not no_custom_emoji_download,
+        )
+        _json_output({"success": True, **result})
+    except Exception as exc:
+        _json_output({"success": False, "error": str(exc)})
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

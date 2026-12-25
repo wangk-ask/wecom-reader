@@ -24,8 +24,20 @@ Thumbs.db
 
 # Project specific
 wxwork_decrypted/
+media_archive/
+whisper_models/
 wxwork_keys.json
 config.json
+.env
 *.db
 *.db-wal
 *.db-shm
+watch.log
+watch-error.log
+watch.pid
+watch-runtime.log
+watch-runtime-error.log
+
+watch-supervisor.log
+watch-supervisor.pid
+watch.stop

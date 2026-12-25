@@ -19,8 +19,11 @@ from typing import Optional
 
 from .decrypt import is_plain_sqlite, is_wxsqlite3_aes128_page1, verify_key
 
-# Windows API constants
-kernel32 = ctypes.windll.kernel32
+# Windows API constants. The reader can still browse already-decrypted or plain
+# SQLite databases inside a Linux container, so importing the package must not
+# require Windows DLLs. Key extraction itself remains Windows-only.
+IS_WINDOWS = os.name == "nt"
+kernel32 = ctypes.windll.kernel32 if IS_WINDOWS else None
 MEM_COMMIT = 0x1000
 READABLE = {0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80}
 
@@ -174,6 +177,12 @@ def extract_key(
     Raises:
         RuntimeError: If WXWork.exe is not running or no keys found.
     """
+    if not IS_WINDOWS:
+        raise RuntimeError(
+            "WXWork.exe key extraction requires Windows. "
+            "Mount a directory containing plain or already-decrypted SQLite databases."
+        )
+
     if db_dir is None:
         db_dir = _auto_detect_db_dir()
     if not db_dir or not os.path.isdir(db_dir):
