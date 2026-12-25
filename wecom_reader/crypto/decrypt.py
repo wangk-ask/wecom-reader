@@ -10,6 +10,7 @@ Encryption parameters (from wechat-decrypt wxwork_crypto.py):
 import hashlib
 import os
 import struct
+import time
 
 from Cryptodome.Cipher import AES
 
@@ -124,11 +125,183 @@ def decrypt_database(db_path: str, out_path: str, raw_key: bytes) -> None:
     total_pages = (size + PAGE_SZ - 1) // PAGE_SZ
     os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
 
-    with open(db_path, "rb") as fin, open(out_path, "wb") as fout:
-        for page_no in range(1, total_pages + 1):
-            page = fin.read(PAGE_SZ)
-            if not page:
-                break
-            if len(page) < PAGE_SZ:
-                page += b"\x00" * (PAGE_SZ - len(page))
-            fout.write(decrypt_page(raw_key, page, page_no))
+    # Replace the previous snapshot atomically.  The web reader may open the
+    # decrypted database while a host-side watcher is refreshing it.  Writing
+    # directly to out_path would expose a partially decrypted SQLite file and
+    # produce transient "malformed database" errors.
+    temp_path = f"{out_path}.tmp-{os.getpid()}"
+    try:
+        with open(db_path, "rb") as fin, open(temp_path, "wb") as fout:
+            for page_no in range(1, total_pages + 1):
+                page = fin.read(PAGE_SZ)
+                if not page:
+                    break
+                if len(page) < PAGE_SZ:
+                    page += b"\x00" * (PAGE_SZ - len(page))
+                fout.write(decrypt_page(raw_key, page, page_no))
+        os.replace(temp_path, out_path)
+    finally:
+        if os.path.exists(temp_path):
+            os.remove(temp_path)
+
+
+def _wal_checksum(data: bytes, state: tuple[int, int], byte_order: str) -> tuple[int, int]:
+    """Compute SQLite's rolling WAL checksum for an 8-byte-aligned buffer."""
+    if len(data) % 8:
+        raise ValueError("WAL checksum input must be a multiple of 8 bytes")
+    s0, s1 = state
+    for offset in range(0, len(data), 8):
+        x0 = int.from_bytes(data[offset : offset + 4], byte_order)
+        x1 = int.from_bytes(data[offset + 4 : offset + 8], byte_order)
+        s0 = (s0 + x0 + s1) & 0xFFFFFFFF
+        s1 = (s1 + x1 + s0) & 0xFFFFFFFF
+    return s0, s1
+
+
+def _parse_wal_committed_frames(wal: bytes):
+    """Return validated encrypted page frames up to the last WAL commit.
+
+    SQLite leaves the 32-byte WAL header and 24-byte frame headers readable.
+    Each committed frame's page payload remains encrypted and can be decrypted
+    with the same wxSQLite3 page number cipher as a main-database page.
+    """
+    if len(wal) < 32:
+        return [], 0
+    magic, version, page_size, _, salt1, salt2, header_c1, header_c2 = struct.unpack(
+        ">8I", wal[:32]
+    )
+    if magic not in (0x377F0682, 0x377F0683) or version != 3007000:
+        return [], 0
+    if page_size == 1:
+        page_size = 65536
+    if page_size != PAGE_SZ:
+        return [], 0
+
+    byte_order = "little" if magic == 0x377F0682 else "big"
+    checksum = _wal_checksum(wal[:24], (0, 0), byte_order)
+    if checksum != (header_c1, header_c2):
+        return [], 0
+
+    frame_size = 24 + page_size
+    complete_frames = (len(wal) - 32) // frame_size
+    frames = []
+    commit_end = 0
+    committed_db_size = 0
+    offset = 32
+    for _ in range(complete_frames):
+        frame_header = wal[offset : offset + 24]
+        page_data = wal[offset + 24 : offset + frame_size]
+        page_no, db_size, frame_salt1, frame_salt2, frame_c1, frame_c2 = struct.unpack(
+            ">6I", frame_header
+        )
+        if page_no == 0 or (frame_salt1, frame_salt2) != (salt1, salt2):
+            break
+        checksum = _wal_checksum(frame_header[:8] + page_data, checksum, byte_order)
+        if checksum != (frame_c1, frame_c2):
+            break
+        frames.append((page_no, page_data))
+        if db_size:
+            commit_end = len(frames)
+            committed_db_size = db_size
+        offset += frame_size
+
+    if not commit_end:
+        return [], 0
+    return frames[:commit_end], committed_db_size
+
+
+def _stat_signature(path: str):
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return None
+    return stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size
+
+
+def _read_stable_db_and_wal(db_path: str, wal_path: str, attempts: int = 5):
+    """Read a pair of source files only when neither changed during the copy."""
+    for attempt in range(attempts):
+        before_db = _stat_signature(db_path)
+        before_wal = _stat_signature(wal_path)
+        if before_db is None:
+            raise FileNotFoundError(db_path)
+        try:
+            with open(db_path, "rb") as handle:
+                db_data = handle.read()
+            wal_data = b""
+            if before_wal is not None:
+                with open(wal_path, "rb") as handle:
+                    wal_data = handle.read()
+        except OSError:
+            if attempt + 1 == attempts:
+                raise
+            time.sleep(0.02)
+            continue
+        if before_db == _stat_signature(db_path) and before_wal == _stat_signature(wal_path):
+            return db_data, wal_data
+        time.sleep(0.02)
+    raise RuntimeError("WeCom database changed continuously while taking a WAL snapshot")
+
+
+def decrypt_database_with_wal(
+    db_path: str, wal_path: str, out_path: str, raw_key: bytes
+) -> int:
+    """Decrypt an encrypted database and overlay its latest committed WAL pages.
+
+    Returns the number of WAL frames applied. The source database and WAL are
+    read-only. The resulting plaintext database is replaced atomically.
+    """
+    db_data, wal_data = _read_stable_db_and_wal(db_path, wal_path)
+    os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
+    temp_path = f"{out_path}.tmp-{os.getpid()}"
+    applied = 0
+    try:
+        with open(temp_path, "wb") as output:
+            total_pages = (len(db_data) + PAGE_SZ - 1) // PAGE_SZ
+            for page_no in range(1, total_pages + 1):
+                page = db_data[(page_no - 1) * PAGE_SZ : page_no * PAGE_SZ]
+                if len(page) < PAGE_SZ:
+                    page += b"\x00" * (PAGE_SZ - len(page))
+                output.write(decrypt_page(raw_key, page, page_no))
+
+        frames, committed_db_size = _parse_wal_committed_frames(wal_data)
+        if frames:
+            with open(temp_path, "r+b") as output:
+                for page_no, encrypted_page in frames:
+                    if page_no > committed_db_size:
+                        continue
+                    output.seek((page_no - 1) * PAGE_SZ)
+                    output.write(decrypt_page(raw_key, encrypted_page, page_no))
+                    applied += 1
+                output.truncate(committed_db_size * PAGE_SZ)
+        os.replace(temp_path, out_path)
+    finally:
+        if os.path.exists(temp_path):
+            os.remove(temp_path)
+    return applied
+
+
+def snapshot_plain_database_with_wal(db_path: str, wal_path: str, out_path: str) -> int:
+    """Copy a plaintext SQLite database with its latest committed WAL pages."""
+    db_data, wal_data = _read_stable_db_and_wal(db_path, wal_path)
+    frames, committed_db_size = _parse_wal_committed_frames(wal_data)
+    os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
+    temp_path = f"{out_path}.tmp-{os.getpid()}"
+    applied = 0
+    try:
+        with open(temp_path, "wb") as output:
+            output.write(db_data)
+        if frames:
+            with open(temp_path, "r+b") as output:
+                for page_no, page_data in frames:
+                    if page_no > committed_db_size:
+                        continue
+                    output.seek((page_no - 1) * PAGE_SZ)
+                    output.write(page_data)
+                    applied += 1
+                output.truncate(committed_db_size * PAGE_SZ)
+        os.replace(temp_path, out_path)
+    finally:
+        if os.path.exists(temp_path):
+            os.remove(temp_path)
+    return applied

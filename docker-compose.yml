@@ -1,0 +1,36 @@
+services:
+  wecom-reader:
+    build:
+      context: .
+    container_name: wecom-reader
+    environment:
+      WXWORK_DB_DIR: /data
+      WECOM_MEDIA_DIR: /media
+      WECOM_MEDIA_ARCHIVE_DIR: /archive
+      WECOM_ASR_MODEL: ${WECOM_ASR_MODEL:-small}
+      WECOM_ASR_DEVICE: cpu
+      WECOM_ASR_COMPUTE_TYPE: int8
+      HF_HOME: /models
+    ports:
+      - "18765:8765"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/', timeout=3)"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    volumes:
+      # Put plain or exported WeCom databases in ./wecom_data.
+      - ./wecom_data:/data:ro
+      # Keep decrypted databases between container rebuilds.
+      - ./wxwork_decrypted:/app/wxwork_decrypted
+      # Set WECOM_MEDIA_ROOT in .env to the host WXWork Cache directory.
+      - ${WECOM_MEDIA_ROOT:-./wecom_data}:/media:ro
+      # Persist copied media and locally generated voice transcripts.
+      - ./media_archive:/archive
+      # Keep the local Whisper model across container rebuilds.
+      - ./whisper_models:/models
+    restart: unless-stopped
